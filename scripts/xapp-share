@@ -1,0 +1,268 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage:
+  xapp-share [options] <app> [args...]
+
+Examples:
+  xapp-share xterm
+  xapp-share --port 14500 chromium --new-window https://www.kaggle.com/
+  xapp-share --auth xclock
+  xapp-share --dry-run xterm
+
+Options:
+  --port N         TCP port for web client (default: 14500, auto-increments if busy)
+  --display :N     Xpra display id (default: first free starting at :100)
+  --auth           Enable password auth (default is no auth)
+  --no-auth        Disable password auth (default)
+  --daemon         Detach xpra into background (default: foreground)
+  --dry-run        Print command/URLs without launching
+  -h, --help       Show this help
+
+Notes:
+  - Binds to ZeroTier + private LAN IPv4 addresses by default.
+  - Opens an HTML5 client at http://<ip>:<port>/
+EOF
+}
+
+have_cmd() { command -v "$1" >/dev/null 2>&1; }
+
+if ! have_cmd xpra; then
+  echo "ERROR: xpra not found. Install with: sudo apt install -y xpra xauth" >&2
+  exit 1
+fi
+
+port=14500
+display=""
+no_auth=1
+daemon_mode=0
+dry_run=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --port)
+      port="${2:-}"
+      shift 2
+      ;;
+    --display)
+      display="${2:-}"
+      shift 2
+      ;;
+    --auth)
+      no_auth=0
+      shift
+      ;;
+    --no-auth)
+      no_auth=1
+      shift
+      ;;
+    --daemon)
+      daemon_mode=1
+      shift
+      ;;
+    --dry-run)
+      dry_run=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      echo "ERROR: unknown option: $1" >&2
+      usage
+      exit 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [[ $# -lt 1 ]]; then
+  echo "ERROR: missing app command" >&2
+  usage
+  exit 2
+fi
+
+if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+  echo "ERROR: invalid --port: $port" >&2
+  exit 2
+fi
+
+is_private_ipv4() {
+  local ip="$1"
+  [[ "$ip" =~ ^10\. ]] && return 0
+  [[ "$ip" =~ ^192\.168\. ]] && return 0
+  if [[ "$ip" =~ ^172\.([0-9]+)\. ]]; then
+    local octet="${BASH_REMATCH[1]}"
+    (( octet >= 16 && octet <= 31 )) && return 0
+  fi
+  return 1
+}
+
+# Collect bind IPs: ZeroTier iface IPs + private LAN IPs on common LAN interfaces.
+declare -a bind_ips=()
+while read -r ifname cidr; do
+  ip="${cidr%%/*}"
+  [[ "$ip" == 127.* ]] && continue
+  if [[ "$ifname" == zt* ]]; then
+    bind_ips+=("$ip")
+    continue
+  fi
+  if is_private_ipv4 "$ip" && [[ "$ifname" =~ ^(eth|en|wlan|wl|br) ]]; then
+    bind_ips+=("$ip")
+  fi
+done < <(ip -o -4 addr show up scope global 2>/dev/null | awk '{print $2, $4}')
+
+# Fallback to hostname -I parsing if needed.
+if [[ ${#bind_ips[@]} -eq 0 ]]; then
+  for ip in $(hostname -I 2>/dev/null || true); do
+    [[ "$ip" == *:* ]] && continue
+    [[ "$ip" == 127.* ]] && continue
+    if is_private_ipv4 "$ip"; then
+      bind_ips+=("$ip")
+    fi
+  done
+fi
+
+# Deduplicate bind IPs.
+declare -A seen=()
+declare -a unique_ips=()
+for ip in "${bind_ips[@]}"; do
+  [[ -n "${seen[$ip]:-}" ]] && continue
+  seen[$ip]=1
+  unique_ips+=("$ip")
+done
+bind_ips=("${unique_ips[@]}")
+
+if [[ ${#bind_ips[@]} -eq 0 ]]; then
+  echo "ERROR: no ZeroTier/LAN IPv4 addresses found to bind." >&2
+  exit 1
+fi
+
+# Find free port if requested port is busy.
+port_in_use() {
+  local p="$1"
+  ss -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(^|:)$p$"
+}
+for _ in $(seq 1 50); do
+  if ! port_in_use "$port"; then
+    break
+  fi
+  ((port++))
+done
+if port_in_use "$port"; then
+  echo "ERROR: could not find a free port near requested range" >&2
+  exit 1
+fi
+
+# Choose display automatically if not provided.
+if [[ -z "$display" ]]; then
+  for n in $(seq 100 199); do
+    if [[ ! -e "/tmp/.X$n-lock" ]]; then
+      display=":$n"
+      break
+    fi
+  done
+fi
+if [[ -z "$display" ]]; then
+  echo "ERROR: could not allocate xpra display" >&2
+  exit 1
+fi
+
+conf_dir="$HOME/.config/xapp-share"
+pass_file="$conf_dir/xpra.pass"
+mkdir -p "$conf_dir"
+chmod 700 "$conf_dir"
+
+declare -a auth_args=()
+if (( no_auth == 0 )); then
+  if [[ ! -s "$pass_file" ]]; then
+    python3 - <<'PY' > "$pass_file"
+import secrets
+print(secrets.token_urlsafe(24))
+PY
+    chmod 600 "$pass_file"
+  fi
+  auth_args+=("--tcp-auth=file" "--password-file=$pass_file")
+fi
+
+# Build app command for xpra.
+app_cmd=("$@")
+app_bin="${app_cmd[0]}"
+app_base="$(basename "$app_bin")"
+
+# Chromium exits immediately with "Opening in existing browser session" when sharing
+# a profile with an already running desktop browser. Give xapp-share its own profile
+# unless the caller already provided --user-data-dir.
+if [[ "$app_base" =~ ^(chromium|chromium-browser|google-chrome|chrome)$ ]]; then
+  has_user_data_dir=0
+  for arg in "${app_cmd[@]}"; do
+    if [[ "$arg" == --user-data-dir=* ]]; then
+      has_user_data_dir=1
+      break
+    fi
+  done
+  if (( has_user_data_dir == 0 )); then
+    app_profile_dir="$HOME/.cache/xapp-share/profiles/${app_base}-${display#:}"
+    mkdir -p "$app_profile_dir"
+    app_cmd+=("--user-data-dir=$app_profile_dir" "--no-first-run" "--no-default-browser-check")
+  fi
+fi
+
+app_quoted="$(printf '%q ' "${app_cmd[@]}")"
+app_quoted="${app_quoted% }"
+
+declare -a bind_args=()
+for ip in "${bind_ips[@]}"; do
+  bind_args+=("--bind-tcp=${ip}:${port}")
+done
+
+daemon_flag="--daemon=no"
+(( daemon_mode == 1 )) && daemon_flag="--daemon=yes"
+
+xpra_cmd=(
+  xpra start "$display"
+  "$daemon_flag"
+  --html=on
+  --exit-with-children=no
+  --mdns=no
+  "${bind_args[@]}"
+  "${auth_args[@]}"
+  "--start=${app_quoted}"
+)
+
+# Flatten array while preserving tokens.
+flat_cmd=()
+for token in "${xpra_cmd[@]}"; do
+  [[ -n "$token" ]] && flat_cmd+=("$token")
+done
+
+echo "xapp-share launching: ${app_quoted}"
+echo "display: $display"
+echo "port: $port"
+echo "bind addresses: ${bind_ips[*]}"
+if (( no_auth == 0 )); then
+  echo "auth: enabled (password file: $pass_file)"
+else
+  echo "auth: disabled"
+fi
+
+echo "URLs:"
+for ip in "${bind_ips[@]}"; do
+  echo "  http://${ip}:${port}/"
+done
+
+if (( dry_run == 1 )); then
+  echo "dry-run: not launching xpra"
+  exit 0
+fi
+
+exec "${flat_cmd[@]}"

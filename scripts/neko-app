@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage:
+  neko-app <app> [args...]
+  neko-app start <app> [args...]
+  neko-app stop --display :N
+  neko-app status
+  neko-app logs --display :N
+
+Examples:
+  neko-app chromium --new-window https://www.kaggle.com/
+  neko-app start firefox
+  neko-app --port 14500 chromium
+  neko-app stop --display :103
+  neko-app status
+
+Start options:
+  --port N         Web port (default handled by xapp-share)
+  --display :N     Xpra display
+  --auth           Enable password auth
+  --no-auth        Disable auth (default)
+  --foreground     Run in foreground (default is daemon)
+  --dry-run        Print launch info only
+  -h, --help       Show help
+
+Notes:
+  - This exposes apps running directly inside WSL (no Docker).
+  - Backend: xapp-share (xpra HTML5 over LAN/ZeroTier).
+EOF
+}
+
+have_cmd() { command -v "$1" >/dev/null 2>&1; }
+
+if ! have_cmd xapp-share; then
+  echo "ERROR: xapp-share not found. Expected at ~/.local/bin/xapp-share" >&2
+  exit 1
+fi
+
+action="start"
+if [[ $# -eq 0 ]]; then
+  usage
+  exit 2
+fi
+
+case "${1:-}" in
+  -h|--help)
+    usage
+    exit 0
+    ;;
+  start|stop|status|logs)
+    action="$1"
+    shift
+    ;;
+  *)
+    action="start"
+    ;;
+esac
+
+case "$action" in
+  start)
+    daemon=1
+    declare -a xargs=()
+
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --foreground)
+          daemon=0
+          shift
+          ;;
+        --port|--display)
+          xargs+=("$1" "${2:-}")
+          shift 2
+          ;;
+        --auth|--no-auth|--dry-run)
+          xargs+=("$1")
+          shift
+          ;;
+        -h|--help)
+          usage
+          exit 0
+          ;;
+        --)
+          shift
+          break
+          ;;
+        -*)
+          echo "ERROR: unknown option: $1" >&2
+          usage
+          exit 2
+          ;;
+        *)
+          break
+          ;;
+      esac
+    done
+
+    if [[ $# -lt 1 ]]; then
+      echo "ERROR: missing app command" >&2
+      usage
+      exit 2
+    fi
+
+    if (( daemon == 1 )); then
+      exec xapp-share --daemon "${xargs[@]}" "$@"
+    else
+      exec xapp-share "${xargs[@]}" "$@"
+    fi
+    ;;
+
+  status)
+    exec xpra list
+    ;;
+
+  stop)
+    display=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --display)
+          display="${2:-}"
+          shift 2
+          ;;
+        -h|--help)
+          usage
+          exit 0
+          ;;
+        *)
+          echo "ERROR: unknown option: $1" >&2
+          exit 2
+          ;;
+      esac
+    done
+
+    if [[ -z "$display" ]]; then
+      echo "ERROR: stop requires --display :N" >&2
+      exit 2
+    fi
+    exec xpra stop "$display"
+    ;;
+
+  logs)
+    display=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --display)
+          display="${2:-}"
+          shift 2
+          ;;
+        -h|--help)
+          usage
+          exit 0
+          ;;
+        *)
+          echo "ERROR: unknown option: $1" >&2
+          exit 2
+          ;;
+      esac
+    done
+
+    if [[ -z "$display" ]]; then
+      echo "ERROR: logs requires --display :N" >&2
+      exit 2
+    fi
+
+    log_file="/run/user/$(id -u)/xpra/${display}.log"
+    if [[ ! -f "$log_file" ]]; then
+      echo "ERROR: log file not found: $log_file" >&2
+      exit 1
+    fi
+    exec tail -n 200 "$log_file"
+    ;;
+esac
